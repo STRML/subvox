@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct TrainView: View {
@@ -29,7 +30,7 @@ struct TrainView: View {
                         HStack {
                             Text(word)
                             Spacer()
-                            Text("\(model.templates(for: word).count)")
+                            Text("\(model.templateCount(for: word))")
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
@@ -40,13 +41,28 @@ struct TrainView: View {
                     }
                 }
             }
-            HStack {
-                TextField("Add word", text: $newWord)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(addWord)
-                Button("Add", systemImage: "plus", action: addWord)
-                    .labelStyle(.iconOnly)
-                    .disabled(newWord.trimmingCharacters(in: .whitespaces).isEmpty)
+            VStack(spacing: 8) {
+                HStack {
+                    TextField("Add word", text: $newWord)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit(addWord)
+                    Button("Add", systemImage: "plus", action: addWord)
+                        .labelStyle(.iconOnly)
+                        .disabled(newWord.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                Button {
+                    pickAndImportSession()
+                } label: {
+                    Label("Import Session…", systemImage: "square.and.arrow.down")
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                if let status = model.importStatus {
+                    Text(status)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(10)
         }
@@ -55,7 +71,7 @@ struct TrainView: View {
     private var capturePanel: some View {
         let word = model.selectedWord ?? "—"
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Silently mouth “\(word)” while holding Space. Keep your head still; aim for 8–10 takes per word.")
+            Text("Silently mouth “\(word)” while holding Space. Keep your head still; interleave words and aim for 8–10 takes each.")
                 .foregroundStyle(.secondary)
             HoldToCaptureButton(
                 title: "Mouth “\(word)”",
@@ -98,6 +114,19 @@ struct TrainView: View {
         model.addWord(newWord)
         newWord = ""
     }
+
+    private func pickAndImportSession() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = SessionRecorder.root
+        panel.prompt = "Import Session"
+        panel.message = "Choose a recorded Subvox session folder containing motion.csv and events.csv."
+        if panel.runModal() == .OK, let url = panel.url {
+            model.importSession(from: url)
+        }
+    }
 }
 
 private struct TakeTile: View {
@@ -136,16 +165,23 @@ private struct EvaluationPanel: View {
                     FeatureToggle(title: "Acceleration", option: .acceleration)
                     FeatureToggle(title: "Rotation", option: .rotation)
                     FeatureToggle(title: "Attitude", option: .attitude)
+                    FeatureToggle(title: "Derivatives", option: .derivatives)
                     Spacer()
+                    Button(model.isRunningAblation ? "Sweeping…" : "Ablation") { model.runAblation() }
+                        .disabled(model.isRunningAblation)
+                        .help("Compare all feature combinations in parallel")
                     Button(model.isEvaluating ? "Evaluating…" : "Evaluate") { model.evaluate() }
                         .disabled(model.isEvaluating || model.featureSet.isEmpty)
                 }
                 if let result = model.evaluation {
                     EvaluationResultView(result: result)
                 } else {
-                    Text("Needs ≥ 2 words with ≥ 2 takes each. Each take is classified against all the others; the same is repeated with shuffled labels to show what chance looks like.")
+                    Text("Needs ≥ 2 words with ≥ 2 takes each. Each take is classified against all the others with leak-free Fisher channel weighting; the exact same procedure is repeated with shuffled labels.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                if !model.ablation.isEmpty {
+                    AblationTableView(entries: model.ablation)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -183,6 +219,33 @@ private struct EvaluationResultView: View {
             Text(verdict)
                 .font(.callout)
                 .foregroundStyle(result.pValue < 0.05 ? .green : .orange)
+
+            if result.hasBlockOrderRisk {
+                Label("Takes appear recorded in single-word blocks. Interleave words across takes to rule out slow posture-drift bias.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if !result.channelSignals.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Top signal axes (ANOVA F-ratio)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        ForEach(result.channelSignals.prefix(6)) { axis in
+                            Text(String(format: "%@ %.1f", axis.name, axis.fRatio))
+                                .font(.caption2.monospacedDigit())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(axis.fRatio > 2.0 ? Color.green.opacity(0.18) : Color.secondary.opacity(0.12))
+                                )
+                        }
+                    }
+                }
+            }
 
             Grid(horizontalSpacing: 2, verticalSpacing: 2) {
                 GridRow {
@@ -224,5 +287,29 @@ private struct EvaluationResultView: View {
 
     private func percent(_ value: Double) -> String {
         String(format: "%.0f%%", value * 100)
+    }
+}
+
+private struct AblationTableView: View {
+    var entries: [AblationEntry]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Feature ablation sweep")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ForEach(entries) { entry in
+                HStack(spacing: 10) {
+                    Text(entry.featureSet.shortLabel)
+                        .font(.caption.monospaced())
+                        .frame(width: 150, alignment: .leading)
+                    LevelMeter(value: entry.accuracy, tint: entry.pValue < 0.05 ? .green : .gray)
+                    Text(String(format: "%3.0f%%  p=%.3f", entry.accuracy * 100, entry.pValue))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(entry.pValue < 0.05 ? .primary : .secondary)
+                        .frame(width: 96, alignment: .trailing)
+                }
+            }
+        }
     }
 }

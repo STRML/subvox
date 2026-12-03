@@ -3,7 +3,7 @@ import CoreAudio
 import Observation
 
 /// Fans microphone buffers out to consumers (speech recognizer, session recorder) on the
-/// audio render thread. Consumers must be cheap and thread-safe.
+/// audio render thread. Consumers must be cheap, non-blocking, and thread-safe.
 final class AudioSink: @unchecked Sendable {
     typealias Consumer = (AVAudioPCMBuffer, AVAudioTime) -> Void
 
@@ -28,7 +28,9 @@ final class AudioSink: @unchecked Sendable {
     func dispatch(_ buffer: AVAudioPCMBuffer, _ time: AVAudioTime) {
         let (current, levelHandler) = lock.withLock { (Array(consumers.values), onLevel) }
         for consumer in current { consumer(buffer, time) }
-        levelHandler?(Self.normalizedLevel(buffer))
+        if let levelHandler {
+            levelHandler(Self.normalizedLevel(buffer))
+        }
     }
 
     /// RMS of channel 0 mapped from -60…0 dBFS onto 0…1.
@@ -36,7 +38,10 @@ final class AudioSink: @unchecked Sendable {
         guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return 0 }
         let n = Int(buffer.frameLength)
         var sum: Float = 0
-        for i in 0..<n { sum += samples[i] * samples[i] }
+        for i in 0..<n {
+            let v = samples[i]
+            sum += v * v
+        }
         let rms = (sum / Float(n)).squareRoot()
         let db = 20 * log10(max(rms, 1e-7))
         return max(0, min(1, (db + 60) / 60))
@@ -50,27 +55,50 @@ final class AudioService {
     private(set) var devices: [AudioDevices.Device] = []
     private(set) var activeDeviceName: String?
     private(set) var error: String?
+
+    /// Fired whenever the audio engine restarts (e.g. after switching input devices) so
+    /// downstream consumers like `MicTranscriber` can reset to the new format.
+    @ObservationIgnored var onRestart: (() -> Void)?
+
     /// `nil` means "system default input".
     var selectedDeviceID: AudioDeviceID? {
         didSet {
-            guard oldValue != selectedDeviceID, isRunning else { return }
+            guard oldValue != selectedDeviceID, isRunning || isStarting else { return }
+            switchTask?.cancel()
             stop()
-            Task { await start() }
+            switchTask = Task { [weak self] in
+                guard let self, !Task.isCancelled else { return }
+                await self.start()
+                if self.isRunning, !Task.isCancelled {
+                    self.onRestart?()
+                }
+            }
         }
     }
 
     @ObservationIgnored let sink = AudioSink()
     @ObservationIgnored private var engine: AVAudioEngine?
+    @ObservationIgnored private var isStarting = false
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var switchTask: Task<Void, Never>?
 
     func refreshDevices() {
         devices = AudioDevices.inputDevices()
     }
 
     func start() async {
-        guard !isRunning else { return }
+        guard !isRunning, !isStarting else { return }
+        isStarting = true
+        generation += 1
+        let startGen = generation
+        defer { isStarting = false }
+
         error = nil
 
-        guard await AVCaptureDevice.requestAccess(for: .audio) else {
+        let granted = await AVCaptureDevice.requestAccess(for: .audio)
+        // Abort if `stop()` or another `start()` occurred while awaiting permission.
+        guard startGen == generation, !isRunning else { return }
+        guard granted else {
             error = "Microphone access denied. Enable it in System Settings › Privacy & Security."
             return
         }
@@ -105,6 +133,7 @@ final class AudioService {
             try engine.start()
         } catch {
             input.removeTap(onBus: 0)
+            sink.setLevelHandler(nil)
             self.error = error.localizedDescription
             return
         }
@@ -115,10 +144,14 @@ final class AudioService {
     }
 
     func stop() {
-        guard let engine else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        self.engine = nil
+        generation += 1
+        switchTask?.cancel()
+        switchTask = nil
+        if let engine {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            self.engine = nil
+        }
         sink.setLevelHandler(nil)
         isRunning = false
         level = 0

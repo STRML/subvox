@@ -141,13 +141,15 @@ struct DecodeView: View {
         GroupBox("Last segment") {
             VStack(alignment: .leading, spacing: 8) {
                 if let prediction = model.decoded.last?.prediction {
-                    let worst = prediction.ranked.last?.distance ?? 1
+                    let finiteMax = prediction.ranked.map(\.distance).filter(\.isFinite).max() ?? 1
+                    let scale = max(finiteMax * 1.2, 1e-6)
                     ForEach(prediction.ranked) { candidate in
+                        let fill = candidate.distance.isFinite ? max(0, 1 - candidate.distance / scale) : 0
                         HStack {
                             Text(candidate.label).frame(width: 70, alignment: .leading)
-                            LevelMeter(value: 1 - candidate.distance / max(worst * 1.2, 1e-6),
+                            LevelMeter(value: fill,
                                        tint: candidate == prediction.best ? .green : .gray)
-                            Text(String(format: "%.2f", candidate.distance))
+                            Text(candidate.distance.isFinite ? String(format: "%.2f", candidate.distance) : "∞")
                                 .font(.caption.monospacedDigit())
                                 .frame(width: 40, alignment: .trailing)
                         }

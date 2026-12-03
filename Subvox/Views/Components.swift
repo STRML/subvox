@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Multi-channel line plot of motion samples, drawn with Canvas so it keeps up at sensor rate.
+/// Multi-channel line plot of motion samples, drawn with Canvas using zero-copy slicing
+/// so it keeps up at full sensor rate without per-frame array allocations.
 struct SignalPlot: View {
     struct Channel {
         var name: String
@@ -34,9 +35,9 @@ struct SignalPlot: View {
     ]
 
     var body: some View {
-        let range = span ?? ((samples.first?.t ?? 0)...(samples.last?.t ?? 1))
-        let visible = samples.filter { range.contains($0.t) }
-        let scale = max(minScale, channels.flatMap { c in visible.map { abs($0[keyPath: c.value]) } }.max() ?? 0)
+        let range = resolvedRange
+        let slice = visibleSlice(in: range)
+        let scale = maxMagnitude(in: slice)
 
         VStack(alignment: .leading, spacing: 4) {
             if showsHeader {
@@ -61,14 +62,26 @@ struct SignalPlot: View {
                 axis.addLine(to: CGPoint(x: size.width, y: mid))
                 context.stroke(axis, with: .color(.secondary.opacity(0.3)), lineWidth: 0.5)
 
+                guard !slice.isEmpty else { return }
                 let width = max(range.upperBound - range.lowerBound, 1e-3)
+                let invWidth = size.width / width
+                let yScale = (mid - 2) / scale
+
                 for channel in channels {
                     var path = Path()
-                    for (i, s) in visible.enumerated() {
+                    var started = false
+                    for s in slice {
+                        let v = s[keyPath: channel.value]
+                        guard v.isFinite else { continue }
                         let point = CGPoint(
-                            x: (s.t - range.lowerBound) / width * size.width,
-                            y: mid - s[keyPath: channel.value] / scale * (mid - 2))
-                        if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+                            x: (s.t - range.lowerBound) * invWidth,
+                            y: mid - v * yScale)
+                        if !started {
+                            path.move(to: point)
+                            started = true
+                        } else {
+                            path.addLine(to: point)
+                        }
                     }
                     context.stroke(path, with: .color(channel.color), lineWidth: 1.2)
                 }
@@ -77,6 +90,41 @@ struct SignalPlot: View {
             .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
         }
     }
+
+    private var resolvedRange: ClosedRange<TimeInterval> {
+        if let span { return span }
+        let lo = samples.first?.t ?? 0
+        let hi = max(samples.last?.t ?? 1, lo)
+        return lo...hi
+    }
+
+    /// Binary-searches the sorted sample buffer to return a zero-allocation `ArraySlice`.
+    private func visibleSlice(in range: ClosedRange<TimeInterval>) -> ArraySlice<MotionSample> {
+        guard !samples.isEmpty else { return [] }
+        if span == nil { return samples[...] }
+        var lo = 0, hi = samples.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if samples[mid].t < range.lowerBound { lo = mid + 1 } else { hi = mid }
+        }
+        var endLo = lo, endHi = samples.count
+        while endLo < endHi {
+            let mid = (endLo + endHi) >> 1
+            if samples[mid].t <= range.upperBound { endLo = mid + 1 } else { endHi = mid }
+        }
+        return lo < endLo ? samples[lo..<endLo] : []
+    }
+
+    private func maxMagnitude(in slice: ArraySlice<MotionSample>) -> Double {
+        var peak = minScale
+        for s in slice {
+            for c in channels {
+                let v = abs(s[keyPath: c.value])
+                if v.isFinite && v > peak { peak = v }
+            }
+        }
+        return peak
+    }
 }
 
 struct LevelMeter: View {
@@ -84,21 +132,31 @@ struct LevelMeter: View {
     var marker: Double?
     var tint: Color = .green
 
+    private var clampedValue: Double {
+        guard value.isFinite else { return 0 }
+        return min(max(value, 0), 1)
+    }
+
+    private var clampedMarker: Double? {
+        guard let marker, marker.isFinite else { return nil }
+        return min(max(marker, 0), 1)
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(.quaternary)
                 Capsule().fill(tint.gradient)
-                    .frame(width: geo.size.width * min(max(value, 0), 1))
-                if let marker {
+                    .frame(width: geo.size.width * clampedValue)
+                if let m = clampedMarker {
                     Rectangle().fill(.primary)
                         .frame(width: 2)
-                        .offset(x: geo.size.width * min(max(marker, 0), 1) - 1)
+                        .offset(x: geo.size.width * m - 1)
                 }
             }
         }
         .frame(height: 8)
-        .animation(.linear(duration: 0.08), value: value)
+        .animation(.linear(duration: 0.08), value: clampedValue)
     }
 }
 

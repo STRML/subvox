@@ -30,24 +30,38 @@ final class AppModel {
     let recorder = SessionRecorder()
 
     var screen: Screen = .train {
+        willSet {
+            // Always cancel in-flight capture BEFORE changing screen so a decode/sensors
+            // segment can never be routed into the wrong screen (e.g. poisoning Train).
+            if newValue != screen {
+                capture.cancel()
+            }
+        }
         didSet { syncCaptureMode() }
     }
 
     // MARK: Training
 
     private(set) var dataset = TemplateStore.load()
+    private(set) var templateCounts: [String: Int] = [:]
     var selectedWord: String?
     var featureSet: FeatureSet = .all {
         didSet { rebuildClassifier() }
     }
     private(set) var classifier: TemplateClassifier?
     private(set) var evaluation: Evaluation?
+    private(set) var ablation: [AblationEntry] = []
     private(set) var isEvaluating = false
+    private(set) var isRunningAblation = false
     private(set) var lastTemplateID: Template.ID?
+    private(set) var importStatus: String?
 
     // MARK: Decoding
 
     var decodeMode: CaptureController.Mode = .hold {
+        willSet {
+            if newValue != decodeMode { capture.cancel() }
+        }
         didSet { syncCaptureMode() }
     }
     var maxDistance: Double = 1.5
@@ -56,21 +70,38 @@ final class AppModel {
     private(set) var lastSegment: [MotionSample] = []
 
     @ObservationIgnored private var keyMonitor: Any?
+    @ObservationIgnored private var resignObserver: NSObjectProtocol?
     @ObservationIgnored private var started = false
+    @ObservationIgnored private var evaluationGeneration = 0
+    @ObservationIgnored private var evaluationTask: Task<Void, Never>?
+    @ObservationIgnored private var ablationTask: Task<Void, Never>?
 
     init() {
         selectedWord = dataset.vocabulary.first
+        rebuildCounts()
         rebuildClassifier()
+    }
+
+    deinit {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+        if let resignObserver {
+            NotificationCenter.default.removeObserver(resignObserver)
+        }
     }
 
     func start() {
         guard !started else { return }
         started = true
         motion.onSample = { [weak self] sample in self?.ingest(sample) }
+        motion.onDisconnect = { [weak self] in self?.capture.resetStream() }
         capture.onSegment = { [weak self] segment in self?.handleSegment(segment) }
+        audio.onRestart = { [weak self] in self?.transcriber.restartIfRunning() }
         motion.start()
         audio.refreshDevices()
         installKeyMonitor()
+        installAppLifecycleObserver()
     }
 
     private func ingest(_ sample: MotionSample) {
@@ -120,8 +151,22 @@ final class AppModel {
         }
     }
 
+    private func installAppLifecycleObserver() {
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                // Prevent stuck capture if the user Cmd-Tabs away while holding Space.
+                self?.capture.cancel()
+            }
+        }
+    }
+
     private var spaceCapturesMotion: Bool {
-        // Let text fields keep the space bar.
+        // Let text fields, sheets, and alerts keep the space bar.
+        if NSApp.keyWindow?.attachedSheet != nil { return false }
         if NSApp.keyWindow?.firstResponder is NSText { return false }
         switch screen {
         case .train: return selectedWord != nil
@@ -131,6 +176,10 @@ final class AppModel {
     }
 
     // MARK: Dataset editing
+
+    func templateCount(for word: String) -> Int {
+        templateCounts[word] ?? 0
+    }
 
     func templates(for word: String) -> [Template] {
         dataset.templates.filter { $0.label == word }
@@ -162,27 +211,87 @@ final class AppModel {
         persist()
     }
 
+    /// Imports labelled motion takes from a recorded session folder (`motion.csv` + `events.csv`).
+    func importSession(from directory: URL) {
+        do {
+            let imported = try SessionImporter.load(directory: directory)
+            guard !imported.templates.isEmpty else {
+                importStatus = "No labelled segments found in \(directory.lastPathComponent)."
+                return
+            }
+            for template in imported.templates {
+                if !dataset.vocabulary.contains(template.label) {
+                    dataset.vocabulary.append(template.label)
+                }
+                dataset.templates.append(template)
+            }
+            if selectedWord == nil { selectedWord = dataset.vocabulary.first }
+            lastTemplateID = imported.templates.last?.id
+            persist()
+            let suffix = imported.skippedEvents > 0 ? " (\(imported.skippedEvents) skipped)" : ""
+            importStatus = "Imported \(imported.templates.count) takes from \(directory.lastPathComponent)\(suffix)."
+        } catch {
+            importStatus = "Import failed: \(error.localizedDescription)"
+        }
+    }
+
+    private func rebuildCounts() {
+        var counts: [String: Int] = [:]
+        for template in dataset.templates {
+            counts[template.label, default: 0] += 1
+        }
+        templateCounts = counts
+    }
+
     private func persist() {
-        TemplateStore.save(dataset)
+        rebuildCounts()
+        TemplateStore.saveAsync(dataset)
         rebuildClassifier()
     }
 
     private func rebuildClassifier() {
+        evaluationGeneration += 1
+        evaluationTask?.cancel()
+        ablationTask?.cancel()
+        isEvaluating = false
+        isRunningAblation = false
         classifier = TemplateClassifier(templates: dataset.templates, featureSet: featureSet)
         evaluation = nil
+        ablation = []
     }
 
     func evaluate() {
         guard !isEvaluating else { return }
+        evaluationGeneration += 1
+        let gen = evaluationGeneration
         isEvaluating = true
         let templates = dataset.templates
         let featureSet = featureSet
-        Task {
+        evaluationTask?.cancel()
+        evaluationTask = Task {
             let result = await Task.detached(priority: .userInitiated) {
                 Evaluation.run(templates: templates, featureSet: featureSet)
             }.value
+            // Discard stale result if dataset or featureSet changed mid-run.
+            guard gen == self.evaluationGeneration, !Task.isCancelled else { return }
             self.evaluation = result
             self.isEvaluating = false
+        }
+    }
+
+    func runAblation() {
+        guard !isRunningAblation else { return }
+        let gen = evaluationGeneration
+        isRunningAblation = true
+        let templates = dataset.templates
+        ablationTask?.cancel()
+        ablationTask = Task {
+            let entries = await Task.detached(priority: .userInitiated) {
+                Evaluation.ablation(templates: templates)
+            }.value
+            guard gen == self.evaluationGeneration, !Task.isCancelled else { return }
+            self.ablation = entries
+            self.isRunningAblation = false
         }
     }
 

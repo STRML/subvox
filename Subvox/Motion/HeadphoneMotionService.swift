@@ -23,6 +23,7 @@ final class HeadphoneMotionService {
     }
 
     static let historySeconds: TimeInterval = 10
+    static let maxHistorySamples = 1200
 
     private(set) var status: Status = .waiting
     private(set) var isConnected = false
@@ -32,12 +33,16 @@ final class HeadphoneMotionService {
     private(set) var sampleCount = 0
 
     var onSample: ((MotionSample) -> Void)?
+    var onDisconnect: (() -> Void)?
 
     @ObservationIgnored private let manager = CMHeadphoneMotionManager()
     @ObservationIgnored private let proxy = DelegateProxy()
-    @ObservationIgnored private var rateWindow: [TimeInterval] = []
+    @ObservationIgnored private var rateTimestamps: [TimeInterval] = []
+    @ObservationIgnored private var rateHead = 0
+    @ObservationIgnored private var isStarted = false
 
     func start() {
+        guard !isStarted else { return }
         guard manager.isDeviceMotionAvailable else {
             status = .unsupported
             return
@@ -50,6 +55,7 @@ final class HeadphoneMotionService {
             break
         }
 
+        isStarted = true
         proxy.onChange = { [weak self] connected in
             Task { @MainActor in self?.connectionChanged(connected) }
         }
@@ -63,16 +69,25 @@ final class HeadphoneMotionService {
     }
 
     func stop() {
+        guard isStarted else { return }
+        isStarted = false
         manager.stopDeviceMotionUpdates()
         manager.stopConnectionStatusUpdates()
+        proxy.onChange = nil
+        manager.delegate = nil
     }
 
     private func connectionChanged(_ connected: Bool) {
+        let wasConnected = isConnected
         isConnected = connected
         if !connected {
             status = .waiting
             sampleRate = 0
-            rateWindow.removeAll()
+            rateTimestamps.removeAll(keepingCapacity: true)
+            rateHead = 0
+            if wasConnected {
+                onDisconnect?()
+            }
         }
     }
 
@@ -89,6 +104,8 @@ final class HeadphoneMotionService {
         guard let motion else { return }
 
         let sample = MotionSample(motion)
+        guard sample.isFinite else { return }
+
         latest = sample
         status = .streaming
         isConnected = true
@@ -99,11 +116,26 @@ final class HeadphoneMotionService {
         if let firstKept = history.firstIndex(where: { $0.t >= cutoff }), firstKept > 0 {
             history.removeFirst(firstKept)
         }
+        if history.count > Self.maxHistorySamples {
+            history.removeFirst(history.count - Self.maxHistorySamples)
+        }
 
-        rateWindow.append(sample.t)
-        rateWindow.removeAll { $0 < sample.t - 1 }
-        if let first = rateWindow.first, sample.t > first {
-            sampleRate = Double(rateWindow.count - 1) / (sample.t - first)
+        // Amortized O(1) sliding 1-second window for sample rate estimation.
+        rateTimestamps.append(sample.t)
+        let rateCutoff = sample.t - 1.0
+        while rateHead < rateTimestamps.count && rateTimestamps[rateHead] < rateCutoff {
+            rateHead += 1
+        }
+        let activeCount = rateTimestamps.count - rateHead
+        if activeCount >= 2 {
+            let span = sample.t - rateTimestamps[rateHead]
+            if span > 1e-4 {
+                sampleRate = Double(activeCount - 1) / span
+            }
+        }
+        if rateHead > 128 {
+            rateTimestamps.removeFirst(rateHead)
+            rateHead = 0
         }
 
         onSample?(sample)

@@ -2,40 +2,31 @@ import CoreAudio
 import SwiftUI
 
 struct SensorsView: View {
-    @Environment(AppModel.self) private var model
-
     var body: some View {
-        let motion = model.motion
-        let span = motion.latest.map { ($0.t - 8)...$0.t }
-
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top, spacing: 16) {
-                    motionCard
+                    MotionStatusCard()
                     MicrophoneCard()
                 }
 
-                GroupBox("Live motion (last 8 s)") {
-                    VStack(spacing: 12) {
-                        SignalPlot(title: "User acceleration (g)", samples: motion.history,
-                                   channels: SignalPlot.acceleration, span: span, minScale: 0.01)
-                        SignalPlot(title: "Rotation rate (rad/s)", samples: motion.history,
-                                   channels: SignalPlot.rotation, span: span, minScale: 0.05)
-                        SignalPlot(title: "Attitude (rad)", samples: motion.history,
-                                   channels: SignalPlot.attitude, span: span, minScale: 0.1)
-                    }
-                    .padding(6)
-                }
+                LiveMotionPlotsCard()
 
                 RecordingCard()
             }
             .padding(20)
         }
     }
+}
 
-    private var motionCard: some View {
+/// Isolated observer for `motion.latest` / `motion.sampleCount` so 25–100 Hz updates don't
+/// invalidate sibling cards (`MicrophoneCard`, `RecordingCard`).
+private struct MotionStatusCard: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
         let motion = model.motion
-        return GroupBox("AirPods motion") {
+        GroupBox("AirPods motion") {
             VStack(alignment: .leading, spacing: 8) {
                 LabeledContent("Status", value: motion.status.label)
                 LabeledContent("Sample rate", value: String(format: "%.1f Hz", motion.sampleRate))
@@ -51,6 +42,26 @@ struct SensorsView: View {
             }
             .font(.callout.monospacedDigit())
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(6)
+        }
+    }
+}
+
+private struct LiveMotionPlotsCard: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let motion = model.motion
+        let span = motion.latest.map { ($0.t - 8)...$0.t }
+        GroupBox("Live motion (last 8 s)") {
+            VStack(spacing: 12) {
+                SignalPlot(title: "User acceleration (g)", samples: motion.history,
+                           channels: SignalPlot.acceleration, span: span, minScale: 0.01)
+                SignalPlot(title: "Rotation rate (rad/s)", samples: motion.history,
+                           channels: SignalPlot.rotation, span: span, minScale: 0.05)
+                SignalPlot(title: "Attitude (rad)", samples: motion.history,
+                           channels: SignalPlot.attitude, span: span, minScale: 0.1)
+            }
             .padding(6)
         }
     }
