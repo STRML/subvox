@@ -74,6 +74,13 @@ struct TemplateClassifier: Sendable {
     let featureSet: FeatureSet
     let channelSignals: [ChannelSignal]
     let kNeighbors: Int
+    /// Median duration (seconds) of the trimmed training templates.
+    let medianDuration: TimeInterval
+    /// Observed duration bounds (seconds) across trimmed training templates.
+    let durationRange: ClosedRange<TimeInterval>
+    /// Median Fisher-weighted RMS amplitude across trimmed training templates (used to reject
+    /// dead silence during continuous streaming word spotting).
+    let medianWeightedRMS: Double
 
     private struct Prototype: Sendable {
         let labelIndex: Int
@@ -93,8 +100,10 @@ struct TemplateClassifier: Sendable {
         // Filter out empty/degenerate templates so a bad take can never zero out channel scales.
         var validLabels: [String] = []
         var rawSeqs: [FeatureSequence] = []
+        var trimmedDurations: [TimeInterval] = []
         validLabels.reserveCapacity(templates.count)
         rawSeqs.reserveCapacity(templates.count)
+        trimmedDurations.reserveCapacity(templates.count)
 
         for template in templates {
             let trimmed = MotionFeatures.trim(template.samples)
@@ -103,6 +112,9 @@ struct TemplateClassifier: Sendable {
             guard !seq.isEmpty else { continue }
             validLabels.append(template.label)
             rawSeqs.append(seq)
+            if let first = trimmed.first, let last = trimmed.last {
+                trimmedDurations.append(max(0.2, last.t - first.t))
+            }
         }
 
         let uniqueLabels = Array(Set(validLabels)).sorted()
@@ -147,9 +159,23 @@ struct TemplateClassifier: Sendable {
             return Prototype(labelIndex: c, sequence: proto)
         }
 
+        let sortedDurations = trimmedDurations.sorted()
+        let medDur = sortedDurations.isEmpty ? 0.9 : sortedDurations[sortedDurations.count / 2]
+        let minDur = max(0.25, sortedDurations.first ?? medDur)
+        let maxDur = max(minDur, min(3.0, sortedDurations.last ?? medDur))
+
+        let templateRMSValues = rawSeqs.map { seq -> Double in
+            let weighted = seq.multiplied(by: invScales).clipped(limit: Self.clipLimit).multiplied(by: weights)
+            return Self.sequenceRMS(weighted)
+        }.sorted()
+        let medRMS = templateRMSValues.isEmpty ? 0.5 : templateRMSValues[templateRMSValues.count / 2]
+
         self.featureSet = featureSet
         self.channelSignals = signals
         self.kNeighbors = min(3, max(1, minClassCount))
+        self.medianDuration = max(0.3, min(2.5, medDur))
+        self.durationRange = minDur...maxDur
+        self.medianWeightedRMS = max(medRMS, 1e-4)
         self.sortedLabels = uniqueLabels
         self.prototypes = prototypes
         self.invScales = invScales
@@ -157,13 +183,20 @@ struct TemplateClassifier: Sendable {
     }
 
     func rank(_ samples: [MotionSample]) -> [RankedLabel] {
-        let trimmed = MotionFeatures.trim(samples)
-        let raw = MotionFeatures.sequence(trimmed, set: featureSet)
+        rankWindow(samples, trim: true).ranked
+    }
+
+    /// Scores a candidate sample slice, returning both ranked class distances and the slice's
+    /// Fisher-weighted RMS amplitude (used by `StreamingSpotter` to gate out resting silence).
+    func rankWindow(_ samples: [MotionSample], trim: Bool = false) -> (ranked: [RankedLabel], weightedRMS: Double) {
+        let input = trim ? MotionFeatures.trim(samples) : samples
+        let raw = MotionFeatures.sequence(input, set: featureSet)
         guard !raw.isEmpty else {
-            return sortedLabels.map { RankedLabel(label: $0, distance: .infinity) }
+            return (sortedLabels.map { RankedLabel(label: $0, distance: .infinity) }, 0)
         }
         let clipped = raw.multiplied(by: invScales).clipped(limit: Self.clipLimit)
         let querySeq = clipped.multiplied(by: weights)
+        let rms = Self.sequenceRMS(querySeq)
         let queryResampled = clipped.resampled(to: Self.prototypeFrames).multiplied(by: weights)
 
         var scratchPrev: [Float] = []
@@ -187,7 +220,22 @@ struct TemplateClassifier: Sendable {
             if $0.distance != $1.distance { return $0.distance < $1.distance }
             return $0.label < $1.label
         }
-        return results
+        return (results, rms)
+    }
+
+    private static func sequenceRMS(_ seq: FeatureSequence) -> Double {
+        guard !seq.isEmpty else { return 0 }
+        var sumSq: Double = 0
+        let stride = seq.stride
+        let d = seq.channelCount
+        for i in 0..<seq.frameCount {
+            let base = i * stride
+            for c in 0..<d {
+                let v = Double(seq.data[base + c])
+                sumSq += v * v
+            }
+        }
+        return (sumSq / Double(seq.frameCount * d)).squareRoot()
     }
 
     func predict(_ samples: [MotionSample], maxDistance: Double, minConfidence: Double) -> Prediction {

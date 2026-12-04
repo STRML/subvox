@@ -27,6 +27,7 @@ final class AppModel {
     let audio = AudioService()
     let transcriber = MicTranscriber()
     let capture = CaptureController()
+    let spotter = StreamingSpotter()
     let recorder = SessionRecorder()
 
     var screen: Screen = .train {
@@ -35,6 +36,7 @@ final class AppModel {
             // segment can never be routed into the wrong screen (e.g. poisoning Train).
             if newValue != screen {
                 capture.cancel()
+                spotter.reset()
             }
         }
         didSet { syncCaptureMode() }
@@ -60,8 +62,15 @@ final class AppModel {
 
     var decodeMode: CaptureController.Mode = .hold {
         willSet {
-            if newValue != decodeMode { capture.cancel() }
+            if newValue != decodeMode {
+                capture.cancel()
+                spotter.reset()
+            }
         }
+        didSet { syncCaptureMode() }
+    }
+    /// Explicit on/off switch for Continuous spotting so it can be paused instantly without changing mode.
+    var continuousListening = true {
         didSet { syncCaptureMode() }
     }
     var maxDistance: Double = 1.5
@@ -95,22 +104,39 @@ final class AppModel {
         guard !started else { return }
         started = true
         motion.onSample = { [weak self] sample in self?.ingest(sample) }
-        motion.onDisconnect = { [weak self] in self?.capture.resetStream() }
+        motion.onDisconnect = { [weak self] in
+            self?.capture.resetStream()
+            self?.spotter.reset()
+        }
         capture.onSegment = { [weak self] segment in self?.handleSegment(segment) }
+        spotter.onSpot = { [weak self] segment, prediction in self?.handleSpotted(segment, prediction: prediction) }
         audio.onRestart = { [weak self] in self?.transcriber.restartIfRunning() }
         motion.start()
         audio.refreshDevices()
         installKeyMonitor()
         installAppLifecycleObserver()
+        syncCaptureMode()
     }
 
     private func ingest(_ sample: MotionSample) {
         capture.ingest(sample)
+        spotter.ingest(sample, classifier: classifier, maxDistance: maxDistance, minConfidence: minConfidence)
         recorder.record(sample)
     }
 
     private func syncCaptureMode() {
         capture.autoEnabled = screen == .decode && decodeMode == .auto
+        let shouldSpot = screen == .decode && decodeMode == .stream && continuousListening && classifier != nil
+        spotter.isEnabled = shouldSpot
+        if !shouldSpot { spotter.reset() }
+    }
+
+    private func handleSpotted(_ segment: [MotionSample], prediction: Prediction) {
+        guard screen == .decode, decodeMode == .stream, continuousListening else { return }
+        lastSegment = segment
+        decoded.append(DecodedWord(prediction: prediction))
+        recorder.logEvent(segment, kind: "stream",
+                          label: prediction.best?.label ?? "", confidence: prediction.confidence)
     }
 
     private func handleSegment(_ segment: [MotionSample]) {
@@ -255,9 +281,11 @@ final class AppModel {
         ablationTask?.cancel()
         isEvaluating = false
         isRunningAblation = false
+        spotter.reset()
         classifier = TemplateClassifier(templates: dataset.templates, featureSet: featureSet)
         evaluation = nil
         ablation = []
+        syncCaptureMode()
     }
 
     func evaluate() {

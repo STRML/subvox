@@ -34,17 +34,20 @@ struct DecodeView: View {
                     ForEach(CaptureController.Mode.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 320)
+                .frame(maxWidth: 420)
 
-                if model.decodeMode == .hold {
+                switch model.decodeMode {
+                case .hold:
                     HoldToCaptureButton(
                         title: "Mouth a word",
                         isCapturing: capture.isCapturing,
                         isEnabled: model.classifier != nil && model.motion.status == .streaming,
                         onBegin: capture.begin,
                         onEnd: capture.end)
-                } else {
+                case .auto:
                     autoControls
+                case .stream:
+                    continuousControls
                 }
 
                 HStack(spacing: 24) {
@@ -96,6 +99,81 @@ struct DecodeView: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private var continuousControls: some View {
+        @Bindable var model = model
+        @Bindable var spotter = model.spotter
+        let isActive = spotter.isEnabled && model.motion.status == .streaming
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Toggle("Continuous spotting", isOn: $model.continuousListening)
+                    .toggleStyle(.switch)
+                    .disabled(model.classifier == nil)
+                Spacer()
+                Circle()
+                    .fill(spotterStatusColor(isActive: isActive, spotter: spotter))
+                    .frame(width: 10, height: 10)
+                Text(spotterStatusText(isActive: isActive, spotter: spotter))
+                    .font(.caption)
+            }
+            LevelMeter(
+                value: spotter.activityLevel,
+                marker: min(spotter.minActivityRatio / 1.5, 1),
+                tint: spotter.activeCandidate != nil ? .green : .blue)
+            HStack(spacing: 24) {
+                LabeledContent("Min activity") {
+                    Slider(value: $spotter.minActivityRatio, in: 0.1...0.9).frame(width: 120)
+                    Text(String(format: "%.0f%%", spotter.minActivityRatio * 100))
+                        .monospacedDigit().frame(width: 36)
+                }
+                LabeledContent("Cooldown") {
+                    Slider(value: $spotter.refractorySeconds, in: 0.2...1.2).frame(width: 120)
+                    Text(String(format: "%.2fs", spotter.refractorySeconds))
+                        .monospacedDigit().frame(width: 42)
+                }
+            }
+            .font(.callout)
+            if !spotter.liveScores.isEmpty {
+                let finiteMax = spotter.liveScores.map(\.distance).filter(\.isFinite).max() ?? 1
+                let scale = max(finiteMax * 1.2, 1e-6)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Live match scores")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    ForEach(spotter.liveScores.prefix(5)) { candidate in
+                        let fill = candidate.distance.isFinite ? max(0, 1 - candidate.distance / scale) : 0
+                        HStack {
+                            Text(candidate.label).font(.caption).frame(width: 70, alignment: .leading)
+                            LevelMeter(
+                                value: fill,
+                                tint: candidate.label == spotter.activeCandidate ? .green : .blue.opacity(0.6))
+                            Text(candidate.distance.isFinite ? String(format: "%.2f", candidate.distance) : "∞")
+                                .font(.caption2.monospacedDigit())
+                                .frame(width: 40, alignment: .trailing)
+                        }
+                    }
+                }
+            } else {
+                Text("Scores sliding windows continuously against your trained words and commits once at each match peak. Switch off or pick Hold Space anytime.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func spotterStatusColor(isActive: Bool, spotter: StreamingSpotter) -> Color {
+        guard isActive else { return .secondary.opacity(0.3) }
+        if spotter.isInCooldown { return .orange }
+        if spotter.activeCandidate != nil { return .green }
+        return .blue
+    }
+
+    private func spotterStatusText(isActive: Bool, spotter: StreamingSpotter) -> String {
+        guard isActive else { return model.continuousListening ? "Waiting for AirPods" : "Paused" }
+        if spotter.isInCooldown { return "Cooldown" }
+        if let candidate = spotter.activeCandidate { return "Matching “\(candidate)”" }
+        return "Listening"
     }
 
     // MARK: Transcript

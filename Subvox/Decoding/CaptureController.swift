@@ -8,6 +8,7 @@ final class CaptureController {
     enum Mode: String, CaseIterable, Identifiable {
         case hold = "Hold Space"
         case auto = "Auto-detect"
+        case stream = "Continuous"
         var id: String { rawValue }
     }
 
